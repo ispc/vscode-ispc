@@ -49,6 +49,9 @@ jobs:
           exit 1
         fi
         echo "count=$(jq '.metadata.vulnerabilities.total' "$f")" >> "$GITHUB_OUTPUT"
+        # metadata.total counts package names, so fixing one of several copies of a package
+        # would not change it. Count vulnerable install paths instead.
+        echo "nodes=$(jq '[.vulnerabilities[]?.nodes[]?] | unique | length' "$f")" >> "$GITHUB_OUTPUT"
 
     # Without --force: only in-range updates, so no breaking major bumps of direct deps.
     # Exits non-zero whenever vulnerabilities remain, so only real npm errors are surfaced.
@@ -67,7 +70,7 @@ jobs:
       id: after
       if: steps.before.outputs.count != '0'
       env:
-        BEFORE: ${{ steps.before.outputs.count }}
+        BEFORE: ${{ steps.before.outputs.nodes }}
       run: |
         f="$RUNNER_TEMP/audit-after.json"
         npm audit --json > "$f" || true
@@ -76,7 +79,8 @@ jobs:
           cat "$f"
           exit 1
         fi
-        after=$(jq '.metadata.vulnerabilities.total' "$f")
+        after=$(jq '[.vulnerabilities[]?.nodes[]?] | unique | length' "$f")
+        echo "Vulnerable install paths: $BEFORE before, $after after"
         if [ "$after" -lt "$BEFORE" ] && ! git diff --quiet -- package.json package-lock.json; then
           echo "fixed=true" >> "$GITHUB_OUTPUT"
         else
@@ -100,12 +104,13 @@ jobs:
           echo
           echo "### Fixed"
           jq -r --slurpfile after "$RUNNER_TEMP/audit-after.json" '
-            ($after[0].vulnerabilities // {}) as $a
+            ([$after[0].vulnerabilities // {} | .[].nodes[]?]) as $a
             | (.vulnerabilities // {}) | to_entries[]
-            | select(.key as $k | $a | has($k) | not)
-            | ([.value.via[] | objects | .title] | unique | join("; ")) as $t
-            | "- `\(.key)` (\(.value.severity)): "
-              + (if $t == "" then "via " + ([.value.via[] | strings] | unique | join(", ")) else $t end)
+            | .key as $k | .value as $v
+            | ([$v.via[] | objects | .title] | unique | join("; ")) as $t
+            | $v.nodes[]? | select(. as $n | $a | any(. == $n) | not)
+            | "- `\($k)` at `\(.)` (\($v.severity)): "
+              + (if $t == "" then "via " + ([$v.via[] | strings] | unique | join(", ")) else $t end)
           ' "$RUNNER_TEMP/audit-before.json" | grep . || echo "_None_"
           echo
           echo "### Still vulnerable (needs a major bump or \`overrides\`)"
